@@ -52,6 +52,22 @@ You have many tools to get data from VictoriaLogs, but try to specify the query 
 Try not to second guess information - if you don't know something or lack information, it's better to ask.
 `
 
+func newMCPServer(mode string, stateless bool, hooks *server.Hooks, instructions string) *server.MCPServer {
+	// Stateless HTTP disables streaming, so clients cannot receive these notifications.
+	notifications := mode != "http" || !stateless
+	return server.NewMCPServer(
+		"VictoriaLogs",
+		fmt.Sprintf("v%s (date: %s)", version, date),
+		server.WithRecovery(),
+		server.WithLogging(),
+		server.WithToolCapabilities(notifications),
+		server.WithResourceCapabilities(notifications, notifications),
+		server.WithPromptCapabilities(notifications),
+		server.WithHooks(hooks),
+		server.WithInstructions(instructions),
+	)
+}
+
 func main() {
 	// Use a dedicated FlagSet: VictoriaMetrics packages register their own
 	// flags (including -version) on flag.CommandLine.
@@ -102,17 +118,7 @@ func main() {
 		instructions = override
 	}
 
-	s := server.NewMCPServer(
-		"VictoriaLogs",
-		fmt.Sprintf("v%s (date: %s)", version, date),
-		server.WithRecovery(),
-		server.WithLogging(),
-		server.WithToolCapabilities(true),
-		server.WithResourceCapabilities(true, true),
-		server.WithPromptCapabilities(true),
-		server.WithHooks(combinedHooks),
-		server.WithInstructions(instructions),
-	)
+	s := newMCPServer(c.ServerMode(), c.Stateless(), combinedHooks, instructions)
 
 	tools.RegisterToolHits(s, c)
 	tools.RegisterToolFlags(s, c)
