@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	vmcloud "github.com/VictoriaMetrics/victoriametrics-cloud-api-go/v1"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -103,12 +104,31 @@ func (f *fakeCloudAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // resetCloudCaches clears the package-level deployment caches, so tests do not see entries
 // cached by other tests or by previous runs with -count.
 func resetCloudCaches() {
-	cloudAccessTokenCacheMutex.Lock()
-	clear(cloudAccessTokenCache)
-	cloudAccessTokenCacheMutex.Unlock()
-	cloudDeploymentEndpointCacheMux.Lock()
-	clear(cloudDeploymentEndpointCache)
-	cloudDeploymentEndpointCacheMux.Unlock()
+	// The caches are emptied in place: replacing them would race with a fetch goroutine
+	// of singleflight, which still touches its group right after the result is delivered.
+	cloudAccessTokenCache.mu.Lock()
+	clear(cloudAccessTokenCache.items)
+	cloudAccessTokenCache.mu.Unlock()
+	cloudDeploymentEndpointCache.mu.Lock()
+	clear(cloudDeploymentEndpointCache.items)
+	cloudDeploymentEndpointCache.mu.Unlock()
+}
+
+// expireCloudCaches makes all the cached entries expired, as if the TTL has passed.
+func expireCloudCaches() {
+	expired := time.Now().Add(-time.Second)
+	cloudAccessTokenCache.mu.Lock()
+	for k, e := range cloudAccessTokenCache.items {
+		e.expiresAt = expired
+		cloudAccessTokenCache.items[k] = e
+	}
+	cloudAccessTokenCache.mu.Unlock()
+	cloudDeploymentEndpointCache.mu.Lock()
+	for k, e := range cloudDeploymentEndpointCache.items {
+		e.expiresAt = expired
+		cloudDeploymentEndpointCache.items[k] = e
+	}
+	cloudDeploymentEndpointCache.mu.Unlock()
 }
 
 func newCloudConfig(t *testing.T, apiKey string, api *fakeCloudAPI) *config.Config {
@@ -467,10 +487,7 @@ func TestCreateSelectRequestCloudEmptySecret(t *testing.T) {
 			t.Fatalf("Expected empty secret error, got: %v", err)
 		}
 	}
-	cloudAccessTokenCacheMutex.RLock()
-	_, cached := cloudAccessTokenCache["/"+deploymentVLEmptySecret]
-	cloudAccessTokenCacheMutex.RUnlock()
-	if cached {
+	if _, cached := cloudAccessTokenCache.get("/" + deploymentVLEmptySecret); cached {
 		t.Error("Expected the empty secret not to be cached")
 	}
 }
@@ -552,5 +569,111 @@ func TestRuleFileUnusualNames(t *testing.T) {
 				t.Errorf("Expected %q, got %q", want, got)
 			}
 		})
+	}
+}
+
+// TestCloudCacheExpiry tests that an expired access token and deployment endpoint are fetched again,
+// so a change in VictoriaMetrics Cloud takes effect without a restart.
+func TestCloudCacheExpiry(t *testing.T) {
+	api := &fakeCloudAPI{
+		deployments: map[string]vmcloud.DeploymentInfo{
+			deploymentVLOK: {ID: deploymentVLOK, Type: vmcloud.DeploymentTypeVLogs, AccessEndpoint: "https://vl-ok.cloud.example.com"},
+		},
+		tokens:  []vmcloud.AccessToken{{ID: "read", Type: vmcloud.AccessModeRead}},
+		secrets: map[string]string{"read": "read-secret"},
+	}
+	cfg := newCloudConfig(t, "test-key", api)
+	tcr := newToolRequest(map[string]any{"deployment_id": deploymentVLOK})
+
+	authorization := func() string {
+		t.Helper()
+		req, err := CreateSelectRequest(context.Background(), cfg, tcr, "query")
+		if err != nil {
+			t.Fatalf("Failed to create request: %v", err)
+		}
+		return req.Header.Get("Authorization")
+	}
+
+	if got := authorization(); got != "Bearer read-secret" {
+		t.Fatalf("Unexpected Authorization header: %q", got)
+	}
+	calls := api.calls.Load()
+
+	// The entries are fresh: the cloud API isn't asked again, and a rotated secret isn't seen yet.
+	api.secrets["read"] = "rotated-secret"
+	if got := authorization(); got != "Bearer read-secret" {
+		t.Fatalf("Unexpected Authorization header from the cache: %q", got)
+	}
+	if got := api.calls.Load(); got != calls {
+		t.Fatalf("Expected no cloud API calls for fresh entries, got %d", got-calls)
+	}
+
+	// The entries are expired: deployment details, the tokens list and the secret are fetched again.
+	expireCloudCaches()
+	if got := authorization(); got != "Bearer rotated-secret" {
+		t.Fatalf("Unexpected Authorization header after expiry: %q", got)
+	}
+	if got := api.calls.Load(); got != calls+3 {
+		t.Fatalf("Expected 3 cloud API calls after expiry, got %d", got-calls)
+	}
+
+	// The deployment is gone, e.g. removed from the scope of the API key: the call is rejected after expiry.
+	delete(api.deployments, deploymentVLOK)
+	expireCloudCaches()
+	if _, err := CreateSelectRequest(context.Background(), cfg, tcr, "query"); err == nil {
+		t.Fatal("Expected an error for a deployment the cloud API doesn't return anymore")
+	}
+}
+
+// TestCloudTokenEviction tests that an access token rejected by the deployment with 401
+// is fetched again on the next call, while 403 keeps it cached.
+func TestCloudTokenEviction(t *testing.T) {
+	var status atomic.Int64
+	status.Store(http.StatusOK)
+	deployment := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(status.Load()))
+	}))
+	defer deployment.Close()
+
+	api := &fakeCloudAPI{
+		deployments: map[string]vmcloud.DeploymentInfo{
+			deploymentVLOK: {ID: deploymentVLOK, Type: vmcloud.DeploymentTypeVLogs, AccessEndpoint: deployment.URL},
+		},
+		tokens:  []vmcloud.AccessToken{{ID: "read", Type: vmcloud.AccessModeRead}},
+		secrets: map[string]string{"read": "read-secret"},
+	}
+	cfg := newCloudConfig(t, "test-key", api)
+	tcr := newToolRequest(map[string]any{"deployment_id": deploymentVLOK})
+
+	// call does a tool request with the given answer of the deployment
+	// and returns the token it was sent with and the number of the cloud API calls it needed.
+	call := func(deploymentStatus int) (string, int64) {
+		t.Helper()
+		status.Store(int64(deploymentStatus))
+		calls := api.calls.Load()
+		req, err := CreateSelectRequest(context.Background(), cfg, tcr, "query")
+		if err != nil {
+			t.Fatalf("Failed to create request: %v", err)
+		}
+		GetTextBodyForRequest(req, cfg)
+		return req.Header.Get("Authorization"), api.calls.Load() - calls
+	}
+
+	if token, calls := call(http.StatusOK); token != "Bearer read-secret" || calls != 3 {
+		t.Fatalf("Unexpected first call: token %q, %d cloud API calls", token, calls)
+	}
+
+	// 403 keeps the token: the next call doesn't ask the cloud API.
+	api.secrets["read"] = "rotated-secret"
+	call(http.StatusForbidden)
+	if token, calls := call(http.StatusOK); token != "Bearer read-secret" || calls != 0 {
+		t.Fatalf("Unexpected call after 403: token %q, %d cloud API calls", token, calls)
+	}
+
+	// 401 evicts the token: the next call lists the tokens and reveals the secret again,
+	// while the deployment endpoint stays cached.
+	call(http.StatusUnauthorized)
+	if token, calls := call(http.StatusOK); token != "Bearer rotated-secret" || calls != 2 {
+		t.Fatalf("Unexpected call after 401: token %q, %d cloud API calls", token, calls)
 	}
 }

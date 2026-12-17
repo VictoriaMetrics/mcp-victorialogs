@@ -14,7 +14,10 @@ import (
 	vmcloud "github.com/VictoriaMetrics/victoriametrics-cloud-api-go/v1"
 )
 
-const defaultMaxResponseSize = 16 * 1024 * 1024
+const (
+	defaultMaxResponseSize = 16 * 1024 * 1024
+	defaultCloudCacheTTL   = time.Minute
+)
 
 type Config struct {
 	serverMode                 string
@@ -33,6 +36,7 @@ type Config struct {
 	instructionsOverride       string
 	apiKey                     string
 	apiBaseURL                 string
+	cloudCacheTTL              time.Duration
 	warnings                   []string
 
 	entryPointURL *url.URL
@@ -98,6 +102,22 @@ func InitConfig() (*Config, error) {
 			return nil, fmt.Errorf("MCP_HEARTBEAT_INTERVAL must be a non-negative")
 		}
 		heartbeatInterval = interval
+	}
+
+	cloudCacheTTL := defaultCloudCacheTTL
+	cloudCacheTTLStr := os.Getenv("VMC_CACHE_TTL")
+	if cloudCacheTTLStr != "" {
+		ttl, err := time.ParseDuration(cloudCacheTTLStr)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse VMC_CACHE_TTL: %w", err)
+		}
+		if ttl < 0 {
+			return nil, fmt.Errorf("VMC_CACHE_TTL must be non-negative")
+		}
+		// Zero means the default: the cache cannot be disabled.
+		if ttl > 0 {
+			cloudCacheTTL = ttl
+		}
 	}
 
 	maxResponseSize := int64(defaultMaxResponseSize)
@@ -178,6 +198,7 @@ func InitConfig() (*Config, error) {
 		instructionsOverride:       strings.TrimSpace(os.Getenv("MCP_INSTRUCTIONS_OVERRIDE")),
 		apiKey:                     strings.TrimSpace(os.Getenv("VMC_API_KEY")),
 		apiBaseURL:                 strings.TrimSpace(os.Getenv("VMC_API_BASE_URL")),
+		cloudCacheTTL:              cloudCacheTTL,
 		insecureSkipVerify:         insecureSkipVerify,
 	}
 	// Left for backward compatibility
@@ -330,6 +351,12 @@ func (c *Config) HeartbeatInterval() time.Duration {
 // verification. Without TLS overrides, it returns http.DefaultClient.
 func (c *Config) HTTPClient() *http.Client {
 	return c.httpClient
+}
+
+// CloudCacheTTL returns how long deployment access tokens and deployment endpoints
+// from the VictoriaMetrics Cloud API are cached. It is always positive.
+func (c *Config) CloudCacheTTL() time.Duration {
+	return c.cloudCacheTTL
 }
 
 // MaxResponseSize returns the maximum size in bytes of a VictoriaLogs response
