@@ -10,7 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	vmcloud "github.com/VictoriaMetrics/victoriametrics-cloud-api-go/v1"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -104,31 +103,14 @@ func (f *fakeCloudAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // resetCloudCaches clears the package-level deployment caches, so tests do not see entries
 // cached by other tests or by previous runs with -count.
 func resetCloudCaches() {
-	// The caches are emptied in place: replacing them would race with a fetch goroutine
-	// of singleflight, which still touches its group right after the result is delivered.
-	cloudAccessTokenCache.mu.Lock()
-	clear(cloudAccessTokenCache.items)
-	cloudAccessTokenCache.mu.Unlock()
-	cloudDeploymentEndpointCache.mu.Lock()
-	clear(cloudDeploymentEndpointCache.items)
-	cloudDeploymentEndpointCache.mu.Unlock()
+	cloudAccessTokenCache.reset()
+	cloudDeploymentEndpointCache.reset()
 }
 
 // expireCloudCaches makes all the cached entries expired, as if the TTL has passed.
 func expireCloudCaches() {
-	expired := time.Now().Add(-time.Second)
-	cloudAccessTokenCache.mu.Lock()
-	for k, e := range cloudAccessTokenCache.items {
-		e.expiresAt = expired
-		cloudAccessTokenCache.items[k] = e
-	}
-	cloudAccessTokenCache.mu.Unlock()
-	cloudDeploymentEndpointCache.mu.Lock()
-	for k, e := range cloudDeploymentEndpointCache.items {
-		e.expiresAt = expired
-		cloudDeploymentEndpointCache.items[k] = e
-	}
-	cloudDeploymentEndpointCache.mu.Unlock()
+	cloudAccessTokenCache.expire()
+	cloudDeploymentEndpointCache.expire()
 }
 
 func newCloudConfig(t *testing.T, apiKey string, api *fakeCloudAPI) *config.Config {
