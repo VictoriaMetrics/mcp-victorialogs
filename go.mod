@@ -1,6 +1,6 @@
 module github.com/VictoriaMetrics/mcp-victorialogs
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/VictoriaMetrics/VictoriaLogs v1.54.1-0.20261114122617-2a63b8796d28
@@ -10,6 +10,7 @@ require (
 	github.com/blevesearch/bleve/v2 v2.6.3
 	github.com/mark3labs/mcp-go v1.6.0
 	github.com/tmc/langchaingo v0.1.15
+	golang.org/x/sync v0.25.0
 )
 
 require (

@@ -9,7 +9,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
-	"sync"
+	"strings"
 
 	"github.com/VictoriaMetrics/VictoriaLogs/lib/logstorage"
 	vmcloud "github.com/VictoriaMetrics/victoriametrics-cloud-api-go/v1"
@@ -24,6 +24,7 @@ import (
 const defaultStep = "1d"
 
 func CreateSelectRequest(ctx context.Context, cfg *config.Config, tcr mcp.CallToolRequest, path ...string) (*http.Request, error) {
+	ctx = withCloudCacheKey(ctx, cfg, tcr)
 	accountID, projectID, err := GetToolReqTenant(tcr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get tenant: %v", err)
@@ -73,6 +74,7 @@ func CreateSelectRequest(ctx context.Context, cfg *config.Config, tcr mcp.CallTo
 }
 
 func CreateAdminRequest(ctx context.Context, cfg *config.Config, tcr mcp.CallToolRequest, path ...string) (*http.Request, error) {
+	ctx = withCloudCacheKey(ctx, cfg, tcr)
 	selectURL, err := getRootURL(ctx, cfg, tcr, path...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get select URL: %v", err)
@@ -144,11 +146,11 @@ func getToolReqDeploymentID(tcr mcp.CallToolRequest) (string, error) {
 	return deploymentID, nil
 }
 
+// The caches of the cloud API answers. Their TTL is the maximum time a revoked or expired API key,
+// or a rotated access token, keeps working.
 var (
-	cloudAccessTokenCacheMutex      = &sync.RWMutex{}
-	cloudAccessTokenCache           = make(map[string]string)
-	cloudDeploymentEndpointCacheMux = &sync.RWMutex{}
-	cloudDeploymentEndpointCache    = make(map[string]*url.URL)
+	cloudAccessTokenCache        ttlCache[string]
+	cloudDeploymentEndpointCache ttlCache[*url.URL]
 )
 
 // cloudCacheKey returns the key for the per-deployment caches. It includes the API key of the request
@@ -161,7 +163,42 @@ func cloudCacheKey(cfg *config.Config, tcr mcp.CallToolRequest, deploymentID str
 	return fmt.Sprintf("%s/%s", apiKey, deploymentID)
 }
 
+type cloudCacheKeyCtx struct{}
+
+// withCloudCacheKey remembers the cloud cache key of the tool call in the context,
+// so the cached access token can be evicted if the deployment rejects it.
+func withCloudCacheKey(ctx context.Context, cfg *config.Config, tcr mcp.CallToolRequest) context.Context {
+	if !cfg.IsCloud() {
+		return ctx
+	}
+	deploymentID, err := getToolReqDeploymentID(tcr)
+	if err != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, cloudCacheKeyCtx{}, cloudCacheKey(cfg, tcr, deploymentID))
+}
+
+// evictRejectedCloudToken removes the cached access token of the tool call, so the next call
+// gets a fresh one from the cloud API. The token is removed only if it is the one sent in req:
+// a token cached by a concurrent call in the meantime, or a request authorized by custom
+// or passthrough headers, leaves the cache untouched. The deployment endpoint is kept,
+// since a rejected token says nothing about it.
+func evictRejectedCloudToken(req *http.Request) {
+	key, ok := req.Context().Value(cloudCacheKeyCtx{}).(string)
+	if !ok {
+		return
+	}
+	rejected, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		return
+	}
+	cloudAccessTokenCache.deleteIf(key, func(cached string) bool {
+		return cached == rejected
+	})
+}
+
 // getCloudDeploymentEndpoint returns the access endpoint of the VictoriaLogs deployment from the request.
+// The returned URL is shared with other callers and must not be modified.
 func getCloudDeploymentEndpoint(ctx context.Context, cfg *config.Config, tcr mcp.CallToolRequest) (*url.URL, error) {
 	deploymentID, err := getToolReqDeploymentID(tcr)
 	if err != nil {
@@ -172,35 +209,23 @@ func getCloudDeploymentEndpoint(ctx context.Context, cfg *config.Config, tcr mcp
 			return nil, err
 		}
 	}
-	cacheKey := cloudCacheKey(cfg, tcr, deploymentID)
-
-	cloudDeploymentEndpointCacheMux.RLock()
-	endpoint, ok := cloudDeploymentEndpointCache[cacheKey]
-	cloudDeploymentEndpointCacheMux.RUnlock()
-	if ok {
+	return cloudDeploymentEndpointCache.load(ctx, cloudCacheKey(cfg, tcr, deploymentID), cfg.CloudCacheTTL(), func(ctx context.Context) (*url.URL, error) {
+		dd, err := cfg.VMC().GetDeploymentDetails(ctx, deploymentID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get deployment details: %v", err)
+		}
+		if dd.Type != vmcloud.DeploymentTypeVLogs {
+			return nil, fmt.Errorf("unsupported deployment type %s for deployment %s, only %s deployments are supported", dd.Type, deploymentID, vmcloud.DeploymentTypeVLogs)
+		}
+		if dd.AccessEndpoint == "" {
+			return nil, fmt.Errorf("deployment %s has no access endpoint", deploymentID)
+		}
+		endpoint, err := url.Parse(dd.AccessEndpoint)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse deployment access endpoint: %v", err)
+		}
 		return endpoint, nil
-	}
-
-	dd, err := cfg.VMC().GetDeploymentDetails(ctx, deploymentID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get deployment details: %v", err)
-	}
-	if dd.Type != vmcloud.DeploymentTypeVLogs {
-		return nil, fmt.Errorf("unsupported deployment type %s for deployment %s, only %s deployments are supported", dd.Type, deploymentID, vmcloud.DeploymentTypeVLogs)
-	}
-	if dd.AccessEndpoint == "" {
-		return nil, fmt.Errorf("deployment %s has no access endpoint", deploymentID)
-	}
-	endpoint, err = url.Parse(dd.AccessEndpoint)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse deployment access endpoint: %v", err)
-	}
-
-	cloudDeploymentEndpointCacheMux.Lock()
-	cloudDeploymentEndpointCache[cacheKey] = endpoint
-	cloudDeploymentEndpointCacheMux.Unlock()
-
-	return endpoint, nil
+	})
 }
 
 // getBearerToken returns VL_INSTANCE_BEARER_TOKEN, or in cloud mode the secret of an access token
@@ -220,53 +245,43 @@ func getBearerToken(ctx context.Context, cfg *config.Config, tcr mcp.CallToolReq
 			return "", err
 		}
 	}
-	cacheKey := cloudCacheKey(cfg, tcr, deploymentID)
-
-	cloudAccessTokenCacheMutex.RLock()
-	result, ok := cloudAccessTokenCache[cacheKey]
-	cloudAccessTokenCacheMutex.RUnlock()
-	if ok {
-		return result, nil
-	}
-
-	at, err := cfg.VMC().ListDeploymentAccessTokens(ctx, deploymentID)
-	if err != nil {
-		return "", fmt.Errorf("failed to list deployment access tokens: %v", err)
-	}
-	if len(at) == 0 {
-		return "", fmt.Errorf("no access tokens found for deployment %s", deploymentID)
-	}
-	tokenID := ""
-	for _, mode := range []vmcloud.AccessMode{vmcloud.AccessModeRead, vmcloud.AccessModeReadWrite} {
-		for _, t := range at {
-			if t.Type == mode && t.TenantID == "" {
-				tokenID = t.ID
+	return cloudAccessTokenCache.load(ctx, cloudCacheKey(cfg, tcr, deploymentID), cfg.CloudCacheTTL(), func(ctx context.Context) (string, error) {
+		at, err := cfg.VMC().ListDeploymentAccessTokens(ctx, deploymentID)
+		if err != nil {
+			return "", fmt.Errorf("failed to list deployment access tokens: %v", err)
+		}
+		if len(at) == 0 {
+			return "", fmt.Errorf("no access tokens found for deployment %s", deploymentID)
+		}
+		tokenID := ""
+		for _, mode := range []vmcloud.AccessMode{vmcloud.AccessModeRead, vmcloud.AccessModeReadWrite} {
+			for _, t := range at {
+				if t.Type == mode && t.TenantID == "" {
+					tokenID = t.ID
+					break
+				}
+			}
+			if tokenID != "" {
 				break
 			}
 		}
-		if tokenID != "" {
-			break
-		}
-	}
-	if tokenID == "" {
-		for _, t := range at {
-			if (t.Type == vmcloud.AccessModeRead || t.Type == vmcloud.AccessModeReadWrite) && t.TenantID != "" {
-				return "", fmt.Errorf("deployment %s has only read access tokens limited to a tenant, which are not supported; create a read access token without a tenant", deploymentID)
+		if tokenID == "" {
+			for _, t := range at {
+				if (t.Type == vmcloud.AccessModeRead || t.Type == vmcloud.AccessModeReadWrite) && t.TenantID != "" {
+					return "", fmt.Errorf("deployment %s has only read access tokens limited to a tenant, which are not supported; create a read access token without a tenant", deploymentID)
+				}
 			}
+			return "", fmt.Errorf("no read access tokens found for deployment %s", deploymentID)
 		}
-		return "", fmt.Errorf("no read access tokens found for deployment %s", deploymentID)
-	}
-	token, err := cfg.VMC().RevealDeploymentAccessToken(ctx, deploymentID, tokenID)
-	if err != nil {
-		return "", fmt.Errorf("failed to reveal access token for deployment %s: %v", deploymentID, err)
-	}
-	if token.Secret == "" {
-		return "", fmt.Errorf("VictoriaMetrics Cloud API returned an empty secret for access token %s of deployment %s", tokenID, deploymentID)
-	}
-	cloudAccessTokenCacheMutex.Lock()
-	cloudAccessTokenCache[cacheKey] = token.Secret
-	cloudAccessTokenCacheMutex.Unlock()
-	return token.Secret, nil
+		token, err := cfg.VMC().RevealDeploymentAccessToken(ctx, deploymentID, tokenID)
+		if err != nil {
+			return "", fmt.Errorf("failed to reveal access token for deployment %s: %v", deploymentID, err)
+		}
+		if token.Secret == "" {
+			return "", fmt.Errorf("VictoriaMetrics Cloud API returned an empty secret for access token %s of deployment %s", tokenID, deploymentID)
+		}
+		return token.Secret, nil
+	})
 }
 
 func getEntryPointURL(ctx context.Context, cfg *config.Config, tcr mcp.CallToolRequest) (*url.URL, error) {
@@ -321,6 +336,12 @@ func GetTextBodyForRequest(req *http.Request, cfg *config.Config) *mcp.CallToolR
 	body, err := io.ReadAll(bodyReader)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to read response body: %v", err))
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		// The cached access token may be rotated or revoked.
+		// 403 doesn't evict it: the token is valid, but isn't allowed to do the request,
+		// so getting the same token again from the cloud API wouldn't help.
+		evictRejectedCloudToken(req)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return mcp.NewToolResultError(fmt.Sprintf("unexpected response status code %v: %s", resp.StatusCode, string(body)))
