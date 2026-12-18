@@ -9,7 +9,7 @@ require (
 	github.com/VictoriaMetrics/victoriametrics-cloud-api-go v0.5.0
 	github.com/blevesearch/bleve/v2 v2.6.3
 	github.com/mark3labs/mcp-go v1.6.0
-	github.com/tmc/langchaingo v0.1.15
+	github.com/tmc/langchaingo v0.1.18
 	golang.org/x/sync v0.25.0
 )
 
@@ -36,7 +36,7 @@ require (
 	github.com/blevesearch/zapx/v16 v16.3.4 // indirect
 	github.com/blevesearch/zapx/v17 v17.2.5 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
-	github.com/dlclark/regexp2 v1.11.5 // indirect
+	github.com/dlclark/regexp2 v1.12.0 // indirect
 	github.com/golang/snappy v1.0.0 // indirect
 	github.com/google/jsonschema-go v0.4.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
