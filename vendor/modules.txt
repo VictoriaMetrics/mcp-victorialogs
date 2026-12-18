@@ -161,7 +161,7 @@ github.com/blevesearch/zapx/v17
 # github.com/cespare/xxhash/v2 v2.3.0
 ## explicit; go 1.11
 github.com/cespare/xxhash/v2
-# github.com/dlclark/regexp2 v1.11.5
+# github.com/dlclark/regexp2 v1.12.0
 ## explicit; go 1.13
 github.com/dlclark/regexp2
 github.com/dlclark/regexp2/syntax
@@ -213,8 +213,8 @@ github.com/santhosh-tekuri/jsonschema/v6/kind
 ## explicit; go 1.21.0
 github.com/spf13/cast
 github.com/spf13/cast/internal
-# github.com/tmc/langchaingo v0.1.15
-## explicit; go 1.24.4
+# github.com/tmc/langchaingo v0.1.18
+## explicit; go 1.26.0
 github.com/tmc/langchaingo/llms
 github.com/tmc/langchaingo/schema
 github.com/tmc/langchaingo/textsplitter
