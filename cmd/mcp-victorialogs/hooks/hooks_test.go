@@ -12,6 +12,8 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+
+	"github.com/VictoriaMetrics/metrics"
 )
 
 // captureLogs sets a JSON slog default logger with the given level for the duration of the test
@@ -168,4 +170,79 @@ func TestMergeKeepsEveryHookKind(t *testing.T) {
 			t.Errorf("%s has %d hooks after merge, want 2", v.Type().Field(i).Name, field.Len())
 		}
 	}
+}
+
+func TestMetricsHooksEscapeLabelValues(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name    string
+		value   string
+		escaped string
+	}{
+		{
+			name:    "plain value",
+			value:   "client-1.0",
+			escaped: "client-1.0",
+		},
+		{
+			name:    "double quote, backslash and line feed",
+			value:   "a\"b\\c\nd",
+			escaped: `a\"b\\c\nd`,
+		},
+		{
+			name:    "trailing backslash",
+			value:   `a\`,
+			escaped: `a\\`,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ms := metrics.NewSet()
+			hooks := New(ms)
+
+			initialize := &mcp.InitializeRequest{}
+			initialize.Params.ClientInfo = mcp.Implementation{Name: c.value, Version: c.value}
+			callTool := &mcp.CallToolRequest{}
+			callTool.Params.Name = c.value
+			getPrompt := &mcp.GetPromptRequest{}
+			getPrompt.Params.Name = c.value
+			readResource := &mcp.ReadResourceRequest{}
+			readResource.Params.URI = c.value
+
+			hooks.OnAfterInitialize[0](ctx, 1, initialize, &mcp.InitializeResult{})
+			hooks.OnAfterCallTool[0](ctx, 1, callTool, &mcp.CallToolResult{IsError: true})
+			hooks.OnAfterGetPrompt[0](ctx, 1, getPrompt, &mcp.GetPromptResult{})
+			hooks.OnAfterReadResource[0](ctx, 1, readResource, &mcp.ReadResourceResult{})
+			hooks.OnError[0](ctx, 1, mcp.MCPMethod(c.value), nil, errors.New(c.value))
+
+			var buf bytes.Buffer
+			ms.WritePrometheus(&buf)
+			got := buf.String()
+			for _, want := range []string{
+				`mcp_victorialogs_initialize_total{client_name="` + c.escaped + `",client_version="` + c.escaped + `"} 1`,
+				`mcp_victorialogs_call_tool_total{name="` + c.escaped + `",is_error="true"} 1`,
+				`mcp_victorialogs_get_prompt_total{name="` + c.escaped + `"} 1`,
+				`mcp_victorialogs_read_resource_total{uri="` + c.escaped + `"} 1`,
+				`mcp_victorialogs_error_total{method="` + c.escaped + `",error="` + c.escaped + `"} 1`,
+			} {
+				if !strings.Contains(got, want+"\n") {
+					t.Errorf("missing metric %s in:\n%s", want, got)
+				}
+			}
+		})
+	}
+
+	// the error mcp-go returns for a ping sent with protocol version 2026-07-28
+	t.Run("ping error from mcp-go", func(t *testing.T) {
+		ms := metrics.NewSet()
+		New(ms).OnError[0](ctx, 1, mcp.MethodPing, nil, errors.New(`request error: "ping" was removed in protocol version 2026-07-28`))
+
+		var buf bytes.Buffer
+		ms.WritePrometheus(&buf)
+		want := `mcp_victorialogs_error_total{method="ping",error="request error: \"ping\" was removed in protocol version 2026-07-28"} 1` + "\n"
+		if got := buf.String(); got != want {
+			t.Fatalf("got\n%s\nwant\n%s", got, want)
+		}
+	})
 }
