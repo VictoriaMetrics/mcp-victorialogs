@@ -4,8 +4,8 @@ github.com/VictoriaMetrics/VictoriaLogs v1.54.1-0.20261114122617-2a63b8796d28 h1
 github.com/VictoriaMetrics/VictoriaLogs v1.54.1-0.20261114122617-2a63b8796d28/go.mod h1:rCzNQCk2weUUcgc3cZw+fRTozZ06NfRXBN/9c7u2F9k=
 github.com/VictoriaMetrics/VictoriaMetrics v1.158.0 h1:i5O+TWe02K9zcZsUrPCjGYKGJfEwYWpr4TXz6L0MVL0=
 github.com/VictoriaMetrics/VictoriaMetrics v1.158.0/go.mod h1:rTUpMxHGs7l5B6HVgj4TRuI2ARuZu/Jr6N9Ypqg/1X8=
-github.com/VictoriaMetrics/metrics v1.45.0 h1:Tv8dZRAjkO90rBTxYrWOHUWFBHsAKdKcZYmS/Wbo2EU=
-github.com/VictoriaMetrics/metrics v1.45.0/go.mod h1:xDM82ULLYCYdFRgQ2JBxi8Uf1+8En1So9YUwlGTOqTc=
+github.com/VictoriaMetrics/metrics v1.45.1 h1:zlvJwNG4P1IEHM0FafUzyVMC+lw/cl0lbfsjK0PAZ8s=
+github.com/VictoriaMetrics/metrics v1.45.1/go.mod h1:xDM82ULLYCYdFRgQ2JBxi8Uf1+8En1So9YUwlGTOqTc=
 github.com/VictoriaMetrics/metricsql v0.87.6 h1:ntNG1DIPuodX4K/PA/fHHOW3ZyfIQBi/vjTldKxjpW8=
 github.com/VictoriaMetrics/metricsql v0.87.6/go.mod h1:d4EisFO6ONP/HIGDYTAtwrejJBBeKGQYiRl095bS4QQ=
 github.com/VictoriaMetrics/victoriametrics-cloud-api-go v0.5.0 h1:90ifmF3Ac5vQfiYh2uvPij+kbFRpH4je4hZ7ASWJaHg=
